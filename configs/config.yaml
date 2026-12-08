@@ -1,0 +1,26 @@
+project:
+  name: MarineMail AI
+  seed: 42
+
+labels:
+  categories:
+    - Booking & Quotes
+    - Shipment Tracking
+    - Customs & Documentation
+    - Billing & Invoices
+    - Claims & Damages
+    - Operations & Delays
+    - General / Other
+  priorities:
+    - High
+    - Medium
+    - Low
+
+data:
+  emails_per_category: 250
+  split:
+    train: 0.68
+    val: 0.12
+    test: 0.20
+  raw_dir: data/raw
+  processed_dir: data/processed
