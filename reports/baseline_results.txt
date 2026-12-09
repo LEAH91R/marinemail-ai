@@ -1,0 +1,30 @@
+
+===== CATEGORY =====
+Accuracy: 0.829
+                         precision    recall  f1-score   support
+
+     Billing & Invoices       0.97      0.89      0.93        37
+       Booking & Quotes       0.84      0.84      0.84        37
+       Claims & Damages       0.86      0.97      0.91        38
+Customs & Documentation       0.83      1.00      0.90        38
+        General / Other       0.74      0.53      0.62        38
+    Operations & Delays       0.68      0.68      0.68        37
+      Shipment Tracking       0.87      0.89      0.88        38
+
+               accuracy                           0.83       263
+              macro avg       0.83      0.83      0.82       263
+           weighted avg       0.83      0.83      0.82       263
+
+
+===== PRIORITY =====
+Accuracy: 0.624
+              precision    recall  f1-score   support
+
+        High       0.75      0.67      0.71        82
+         Low       0.75      0.29      0.42        72
+      Medium       0.54      0.81      0.65       109
+
+    accuracy                           0.62       263
+   macro avg       0.68      0.59      0.59       263
+weighted avg       0.67      0.62      0.61       263
+
