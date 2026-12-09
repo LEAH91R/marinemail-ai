@@ -24,3 +24,12 @@ data:
     test: 0.20
   raw_dir: data/raw
   processed_dir: data/processed
+
+generation:
+  model: gemini-3.5-flash-lite
+  fallback_model: gemini-3.5-flash-lite
+  emails_per_request: 10
+  temperature: 1.0
+  max_retries: 8
+  wait_between_requests_sec: 4
+  output_file: data/raw/emails_raw.jsonl

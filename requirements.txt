@@ -4,3 +4,5 @@ numpy
 scikit-learn
 matplotlib
 seaborn
+google-genai
+python-dotenv
