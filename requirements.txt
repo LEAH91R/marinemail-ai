@@ -6,3 +6,7 @@ matplotlib
 seaborn
 google-genai
 python-dotenv
+gradio
+transformers
+peft
+torch
