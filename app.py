@@ -1,7 +1,16 @@
+import os
+import re
 import torch
 import gradio as gr
 from transformers import AutoTokenizer, AutoModelForSequenceClassification
 from peft import PeftModel
+from sentence_transformers import SentenceTransformer, util
+from google import genai
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
 BASE = "Qwen/Qwen2.5-0.5B"
 CATS = sorted(["Booking & Quotes", "Shipment Tracking", "Customs & Documentation",
@@ -15,6 +24,7 @@ ROUTE = {"Booking & Quotes": "Sales team", "Shipment Tracking": "Customer servic
 SLA = {"High": "within 4 hours", "Medium": "within 24 hours", "Low": "within 3 days"}
 DOT = {"High": "🔴", "Medium": "🟡", "Low": "🟢"}
 
+# ---------- 1. Our fine-tuned classifiers (Qwen2.5-0.5B + LoRA) ----------
 tok = AutoTokenizer.from_pretrained(BASE)
 if tok.pad_token is None:
     tok.pad_token = tok.eos_token
@@ -28,7 +38,6 @@ def load(path, n):
 print("Loading models...")
 cat_model = load("models/model_category", len(CATS))
 prio_model = load("models/model_priority", len(PRIOS))
-print("Ready!")
 
 def predict(model, labels, text):
     x = tok(text, return_tensors="pt", truncation=True, max_length=256)
@@ -37,17 +46,92 @@ def predict(model, labels, text):
     i = int(p.argmax())
     return labels[i], float(p[i])
 
+# ---------- 2. Hybrid RAG: category section + vector search ----------
+KB = {}
+with open("knowledge_base.md", encoding="utf-8") as f:
+    for block in f.read().split("## ")[1:]:
+        title, _, body = block.partition("\n")
+        KB[title.strip()] = body.strip()
+
+EMB = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+KB_LINES = [l.strip()[2:] for l in open("knowledge_base.md", encoding="utf-8")
+            if l.strip().startswith("- ")]
+KB_VECS = EMB.encode(KB_LINES, convert_to_tensor=True)
+print("Ready!")
+
+def get_context(email, cat, k=2):
+    section = KB.get(cat, "")                       # a) section of the predicted category
+    # b) search per sentence + per 12-word window (works even without punctuation)
+    parts = [s for s in re.split(r"[.?!\n]+", email) if len(s.split()) >= 3]
+    words = email.split()
+    parts += [" ".join(words[i:i + 12]) for i in range(0, max(len(words) - 6, 1), 6)]
+    extra = []
+    for s in parts:
+        q = EMB.encode(s, convert_to_tensor=True)
+        scores = util.cos_sim(q, KB_VECS)[0]
+        for i in scores.topk(k).indices.tolist():
+            line = KB_LINES[i]
+            if line not in section and line not in extra:
+                extra.append(line)
+    print("Retrieved:", extra)
+    if extra:
+        section += "\n\nOther relevant policy lines:\n" + "\n".join("- " + x for x in extra)
+    return section
+
+# ---------- 3. Gemini: translation (non-English) + grounded draft reply ----------
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
+gclient = genai.Client(api_key=GEMINI_KEY) if GEMINI_KEY else None
+
+def to_english(text):
+    if gclient is None or text.isascii():
+        return text                      # already English (or no Gemini): use as is
+    try:
+        r = gclient.models.generate_content(model="gemini-3.5-flash-lite",
+            contents="Translate this email to English. Return only the translation:\n\n" + text)
+        return r.text.strip()
+    except Exception:
+        return text
+
+def draft_reply(email, cat, prio, search_text=None):
+    if gclient is None or cat == "General / Other":
+        return ""
+    policy = get_context(search_text or email, cat)
+    prompt = (f"You are a customer-service agent at a shipping company. A customer sent this email:\n\n{email}\n\n"
+              f"Our system classified it as '{cat}' with priority '{prio}'. It is handled by the {ROUTE[cat]}, "
+              f"and we promise a reply {SLA[prio]}.\n\nCompany policy:\n{policy}\n\n"
+              "Write a short, polite reply (3-5 sentences). Use the company policy where relevant "
+              "(for example, which documents to send and the time limits). Ask for any missing details. "
+              "Do not invent facts, prices or dates that are not in the email or the policy. "
+              "Answer EVERY question in the email. If the policy does not contain the answer, "
+              "say clearly that the relevant team will check and confirm it shortly. Never guess. "
+              "If a policy rule has a condition (for example 'when the delay is on our side'), do not assume it is met: "
+              "say 'if' or explain the condition. Never mention 'policy', 'knowledge base' or internal systems to the customer. "
+              "Do not promise any action that is not written in the policy. "
+              "Write the reply in the same language as the customer's email. "
+                        "If the email is in Hebrew, write only in Hebrew letters (never Arabic letters). "
+              "Use the 'Other relevant policy lines' only if they answer something the customer asked. "
+              "Sign as 'MarineMail Customer Team'.")
+    try:
+        r = gclient.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt)
+        return "\n\n---\n✉️ **Suggested reply (draft, review before sending):**\n\n" + r.text.strip()
+    except Exception:
+        return "\n\n---\n✉️ _Draft reply is unavailable right now._"
+
 def chat(message, history):
     if not message.strip():
         return "Please paste an email 🙂"
-    cat, cp = predict(cat_model, CATS, message)
-    prio, pp = predict(prio_model, PRIOS, message)
+    en = to_english(message)
+    cat, cp = predict(cat_model, CATS, en)
+    prio, pp = predict(prio_model, PRIOS, en)
     reply = (f"📂 **Category:** {cat} ({cp:.0%})\n\n"
              f"{DOT[prio]} **Priority:** {prio} ({pp:.0%})\n\n"
              f"👥 **Route to:** {ROUTE[cat]}\n\n"
              f"⏱️ **Suggested response time:** {SLA[prio]}")
+    if en != message:
+        reply += "\n\n🌐 _Non-English email: translated to English before classification._"
     if min(cp, pp) < 0.6:
         reply += "\n\n⚠️ **Low confidence:** a human should review this email."
+    reply += draft_reply(message, cat, prio, search_text=en)
     return reply
 
 EXAMPLES = [
@@ -87,16 +171,24 @@ footer {display: none !important;}
 """
 
 INFO = (
-    "### 🧠 About the model\n"
-    "**Base:** Qwen2.5-0.5B\n\n"
-    "**Fine-tuning:** LoRA (2 classifiers)\n\n"
-    "**Data:** 1,750 shipping emails, labels cleaned with an LLM judge\n\n"
+    "### 🧠 How it works\n"
+    "**1. Classify:** our fine-tuned Qwen2.5-0.5B + LoRA (2 classifiers) predicts category and priority. "
+    "Non-English emails are first translated to English.\n\n"
+    "**2. Retrieve (hybrid RAG):** the policy section of the predicted category, plus the most similar "
+    "policy lines from the whole knowledge base (vector search per sentence with MiniLM embeddings).\n\n"
+    "**3. Draft:** Gemini writes a reply grounded on the retrieved policy, in the customer's language. "
+    "If the answer is not in the policy, it says the team will confirm. A human reviews it before sending.\n\n"
+    "---\n"
+    "### 📚 Data\n"
+    "1,750 synthetic shipping emails, labels cleaned with an LLM judge, plus hard multi-topic "
+    "and off-topic examples, plus noisy copies (lowercase, no punctuation, no subject).\n\n"
     "---\n"
     "### 📊 Test accuracy\n"
     "| Task | Baseline | Ours |\n"
     "|---|---|---|\n"
-    "| Category | 82.9% | **86.3%** |\n"
-    "| Priority | 62.4% | **82.1%** |\n\n"
+    "| Category | 82.9% | **90.9%** |\n"
+    "| Priority | 62.4% | **83.7%** |\n\n"
+    "_On noisy emails (lowercase, no punctuation, no subject): 89.4% / 79.9%._\n\n"
     "---\n"
     "### 🚦 Priority guide\n"
     "🔴 **High** · reply within 4 hours\n\n"
@@ -113,7 +205,7 @@ INFO = (
 with gr.Blocks(title="MarineMail AI") as demo:
     gr.Markdown(
         "# 🚢 MarineMail AI\n"
-        "Paste a customer email, and I'll classify its **category** and **priority**, and route it to the right team.",
+        "Paste a customer email, and I'll classify its **category** and **priority**, route it to the right team, and **draft a reply**.",
         elem_id="hero",
     )
     with gr.Row(elem_id="toolbar"):

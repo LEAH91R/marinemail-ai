@@ -10,3 +10,4 @@ gradio
 transformers
 peft
 torch
+sentence-transformers
